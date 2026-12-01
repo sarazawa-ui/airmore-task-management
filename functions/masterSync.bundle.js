@@ -25,10 +25,18 @@ __export(masterSync_exports, {
   STOCK_HOURS_JST: () => STOCK_HOURS_JST,
   afternoonStockText: () => afternoonStockText,
   buildSnapshots: () => buildSnapshots,
+  companyHolidays: () => companyHolidays,
   consolidateSalesData: () => consolidateSalesData,
+  dayLabel: () => dayLabel,
   dedupeCompany: () => dedupeCompany,
+  deliveryOf: () => deliveryOf,
+  dueReminderMessage: () => dueReminderMessage,
+  dueTargetDates: () => dueTargetDates,
+  dueTaskOf: () => dueTaskOf,
   isAfternoonStockRun: () => isAfternoonStockRun,
+  isBusinessDay: () => isBusinessDay,
   isMorningRun: () => isMorningRun,
+  jpHolidayName: () => jpHolidayName,
   jstDay: () => jstDay,
   lastScheduledJst: () => lastScheduledJst,
   lastStockScheduledJst: () => lastStockScheduledJst,
@@ -36,6 +44,8 @@ __export(masterSync_exports, {
   morningFollowUps: () => morningFollowUps,
   morningItems: () => morningItems,
   morningText: () => morningText,
+  nextBusinessDay: () => nextBusinessDay,
+  prevBusinessDay: () => prevBusinessDay,
   purgeDeleted: () => purgeDeleted,
   runMasterSync: () => runMasterSync,
   salesRoots: () => salesRoots,
@@ -833,6 +843,159 @@ function planSalesSheetImport(values, { sales, repMap, startMonth }, cid, now = 
 
 // server/masterSync.ts
 var import_zlib = require("zlib");
+
+// src/jpHolidays.ts
+var pad = (n) => String(n).padStart(2, "0");
+var ymdOf = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
+var parse = (ymd) => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return { y, m, d };
+};
+var dowOf = (ymd) => {
+  const { y, m, d } = parse(ymd);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+};
+function addDays(ymd, n) {
+  const { y, m, d } = parse(ymd);
+  const t = new Date(Date.UTC(y, m - 1, d + n));
+  return ymdOf(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+}
+function nthMonday(y, m, n) {
+  const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+  return 1 + (8 - first) % 7 + (n - 1) * 7;
+}
+var vernal = (y) => Math.floor(20.8431 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+var autumnal = (y) => Math.floor(23.2488 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+var cache = /* @__PURE__ */ new Map();
+function jpHolidaysOf(y) {
+  const hit = cache.get(y);
+  if (hit) return hit;
+  const base = /* @__PURE__ */ new Map();
+  const add = (m, d, name) => base.set(ymdOf(y, m, d), name);
+  add(1, 1, "\u5143\u65E5");
+  add(1, nthMonday(y, 1, 2), "\u6210\u4EBA\u306E\u65E5");
+  add(2, 11, "\u5EFA\u56FD\u8A18\u5FF5\u306E\u65E5");
+  add(2, 23, "\u5929\u7687\u8A95\u751F\u65E5");
+  add(3, vernal(y), "\u6625\u5206\u306E\u65E5");
+  add(4, 29, "\u662D\u548C\u306E\u65E5");
+  add(5, 3, "\u61B2\u6CD5\u8A18\u5FF5\u65E5");
+  add(5, 4, "\u307F\u3069\u308A\u306E\u65E5");
+  add(5, 5, "\u3053\u3069\u3082\u306E\u65E5");
+  add(7, nthMonday(y, 7, 3), "\u6D77\u306E\u65E5");
+  add(8, 11, "\u5C71\u306E\u65E5");
+  add(9, nthMonday(y, 9, 3), "\u656C\u8001\u306E\u65E5");
+  add(9, autumnal(y), "\u79CB\u5206\u306E\u65E5");
+  add(10, nthMonday(y, 10, 2), "\u30B9\u30DD\u30FC\u30C4\u306E\u65E5");
+  add(11, 3, "\u6587\u5316\u306E\u65E5");
+  add(11, 23, "\u52E4\u52B4\u611F\u8B1D\u306E\u65E5");
+  const out = new Map(base);
+  for (const day of base.keys()) {
+    const mid = addDays(day, 1);
+    if (!base.has(mid) && base.has(addDays(day, 2)) && dowOf(mid) !== 0) out.set(mid, "\u56FD\u6C11\u306E\u4F11\u65E5");
+  }
+  for (const day of [...base.keys()].sort()) {
+    if (dowOf(day) !== 0) continue;
+    let d = addDays(day, 1);
+    while (out.has(d)) d = addDays(d, 1);
+    out.set(d, "\u632F\u66FF\u4F11\u65E5");
+  }
+  cache.set(y, out);
+  return out;
+}
+var jpHolidayName = (ymd) => jpHolidaysOf(parse(ymd).y).get(ymd) || "";
+function isBusinessDay(ymd, extra) {
+  const w = dowOf(ymd);
+  if (w === 0 || w === 6) return false;
+  if (jpHolidayName(ymd)) return false;
+  return !(extra && extra.has(ymd));
+}
+function nextBusinessDay(ymd, extra) {
+  let d = addDays(ymd, 1);
+  for (let i = 0; i < 60 && !isBusinessDay(d, extra); i++) d = addDays(d, 1);
+  return d;
+}
+function prevBusinessDay(ymd, extra) {
+  let d = addDays(ymd, -1);
+  for (let i = 0; i < 60 && !isBusinessDay(d, extra); i++) d = addDays(d, -1);
+  return d;
+}
+
+// server/dueReminder.ts
+function dueTargetDates(today, extra) {
+  if (!isBusinessDay(today, extra)) return [];
+  const last = nextBusinessDay(today, extra);
+  const out = [];
+  for (let d = addDays(today, 1); d <= last; d = addDays(d, 1)) out.push(d);
+  return out;
+}
+function companyHolidays(calendar) {
+  const rows = Array.isArray(calendar) ? calendar : calendar && calendar.__arr === 1 && calendar.e && typeof calendar.e === "object" ? Object.values(calendar.e) : [];
+  const out = /* @__PURE__ */ new Set();
+  const isDay = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+  for (const r of rows) {
+    if (!r || r.__del || r.kind !== "holiday" || !isDay(r.date)) continue;
+    const end = isDay(r.endDate) && r.endDate >= r.date ? r.endDate : r.date;
+    for (let d = r.date, i = 0; d <= end && i < 400; d = addDays(d, 1), i++) out.add(d);
+  }
+  return out;
+}
+function dueTaskOf(id, raw, dates) {
+  if (!raw || raw._deleted) return null;
+  const due = typeof raw.due === "string" ? raw.due.slice(0, 10) : "";
+  if (!dates.includes(due)) return null;
+  if (raw.status === "\u5B8C\u4E86" || raw.status === "\u4E2D\u6B62") return null;
+  const owner = typeof raw.owner === "string" ? raw.owner.trim() : "";
+  if (!owner) return null;
+  const name = String(raw.act || raw.mid || raw.name || "").trim() || "(\u7121\u984C)";
+  return { id: String(raw.id || id), name, due, owner, goal: raw.goal ? String(raw.goal) : "", status: raw.status ? String(raw.status) : "" };
+}
+var WEEK = ["\u65E5", "\u6708", "\u706B", "\u6C34", "\u6728", "\u91D1", "\u571F"];
+function dayLabel(ymd) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return `${m}/${d}(${WEEK[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]})`;
+}
+var taskUrl = (appUrl, it) => `${appUrl}project.html?ws=${encodeURIComponent(it.wsId)}&task=${encodeURIComponent(it.id)}`;
+var sortItems = (items) => [...items].sort((a, b) => a.due < b.due ? -1 : a.due > b.due ? 1 : a.name.localeCompare(b.name, "ja"));
+function dueReminderMessage(ownerName, items, appUrl) {
+  const list = sortItems(items);
+  const first = list[0];
+  const subject = `\u3010\u2611Hittatsu\u3011\u{1F4C5}\u671F\u65E5\u524D\u65E5\u306E\u304A\u77E5\u3089\u305B\u2010${first.name}${list.length > 1 ? ` \u307B\u304B${list.length - 1}\u4EF6` : ""}`;
+  const lines = [
+    `${ownerName} \u3055\u3093`,
+    "",
+    `\u6B21\u306E\u55B6\u696D\u65E5\u307E\u3067\u306B\u671F\u65E5\u3092\u8FCE\u3048\u308B\u30BF\u30B9\u30AF\u304C ${list.length}\u4EF6 \u3042\u308A\u307E\u3059\u3002`,
+    ""
+  ];
+  for (const it of list) {
+    lines.push(
+      `\u25A0 ${it.name}`,
+      `  \u671F\u65E5\uFF1A${dayLabel(it.due)}`,
+      `  \u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\uFF1A${it.goalName || "(\u672A\u7D10\u4ED8)"}`,
+      `  \u30EF\u30FC\u30AF\u30B9\u30DA\u30FC\u30B9\uFF1A${it.wsName}`,
+      `  \u30B9\u30C6\u30FC\u30BF\u30B9\uFF1A${it.status || "(\u672A\u8A2D\u5B9A)"}`,
+      `  ${taskUrl(appUrl, it)}`,
+      ""
+    );
+  }
+  lines.push("\u2014 Hittatsu \u3088\u308A\u81EA\u52D5\u9001\u4FE1(\u671F\u65E5\u306E1\u55B6\u696D\u65E5\u524D\u306B\u304A\u77E5\u3089\u305B\u3057\u3066\u3044\u307E\u3059)");
+  const chat = [
+    `\u{1F4C5} *\u671F\u65E5\u524D\u65E5\u306E\u304A\u77E5\u3089\u305B* (${ownerName} \u3055\u3093\u30FB${list.length}\u4EF6)`,
+    ...list.map((it) => `\u2022 ${dayLabel(it.due)} \u671F\u65E5:<${taskUrl(appUrl, it)}|${it.name}>${it.goalName ? `(${it.goalName})` : ""}`)
+  ].join("\n");
+  return { subject, text: lines.join("\n"), chat };
+}
+function deliveryOf(email, hooks) {
+  const key = String(email || "").trim().toLowerCase();
+  const url = String(hooks && hooks.map && hooks.map[key] || "").trim();
+  const ok = /^https:\/\/chat\.googleapis\.com\//.test(url);
+  if (!ok) return { mail: true, chat: "" };
+  const mode = hooks && hooks.modes && hooks.modes[key];
+  if (mode === "mail") return { mail: true, chat: "" };
+  if (mode === "chat") return { mail: false, chat: url };
+  return { mail: true, chat: url };
+}
+
+// server/masterSync.ts
 var SHARED_WS = "shared";
 async function salesRoots(db) {
   const docs = await db.collection("sales3").listDocuments();
@@ -1337,13 +1500,13 @@ async function buildSnapshots(ctx, only) {
 var J_MS = 9 * 60 * 60 * 1e3;
 var KIND_ORDER = ["sales", "customers", "products", "stocks"];
 var KIND_LABEL = { customers: "\u5F97\u610F\u5148\u30DE\u30B9\u30BF", products: "\u5546\u54C1\u30DE\u30B9\u30BF", stocks: "\u5728\u5EAB\u30DE\u30B9\u30BF" };
-var WEEK = "\u65E5\u6708\u706B\u6C34\u6728\u91D1\u571F";
-var pad = (n) => String(n).padStart(2, "0");
+var WEEK2 = "\u65E5\u6708\u706B\u6C34\u6728\u91D1\u571F";
+var pad2 = (n) => String(n).padStart(2, "0");
 var jstOf = (ms) => new Date(ms + J_MS);
 var jstDay = (ms) => jstOf(ms).toISOString().slice(0, 10);
 var hm = (ms) => {
   const d = jstOf(ms);
-  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 };
 var mdhm = (ms) => {
   const d = jstOf(ms);
@@ -1378,7 +1541,7 @@ function morningItems(out, now = /* @__PURE__ */ new Date()) {
 }
 function morningText(items, now = /* @__PURE__ */ new Date(), appUrl = "") {
   const d = jstOf(now.getTime());
-  const head = `\u3010\u2611Hittatsu\u3011\u671D\u306E\u66F4\u65B0\u78BA\u8A8D ${d.getUTCMonth() + 1}/${d.getUTCDate()}(${WEEK[d.getUTCDay()]}) ${hm(now.getTime())}`;
+  const head = `\u3010\u2611Hittatsu\u3011\u671D\u306E\u66F4\u65B0\u78BA\u8A8D ${d.getUTCMonth() + 1}/${d.getUTCDate()}(${WEEK2[d.getUTCDay()]}) ${hm(now.getTime())}`;
   const body = items.length ? items.map((x) => x.line) : ["\u53D6\u308A\u8FBC\u3080\u8A2D\u5B9A\u306E\u30B7\u30FC\u30C8\u304C\u3042\u308A\u307E\u305B\u3093(\u30DE\u30B9\u30BF\u30FB\u8A2D\u5B9A\u3067\u30B7\u30FC\u30C8\u3092\u6307\u5B9A\u3057\u3066\u304F\u3060\u3055\u3044)"];
   return [head, ...body, ...appUrl ? [`Hittatsu\u3092\u958B\u304F: ${appUrl}`] : []].join("\n");
 }
@@ -1406,7 +1569,7 @@ function afternoonStockText(out, now = /* @__PURE__ */ new Date(), appUrl = "") 
   for (const o of out) if (o.which === "stocks") last.set(itemKey(o), o);
   if (!last.size) return null;
   const d = jstOf(now.getTime());
-  const head = `\u3010\u2611Hittatsu\u301114\u6642\u306E\u5728\u5EAB\u66F4\u65B0 ${d.getUTCMonth() + 1}/${d.getUTCDate()}(${WEEK[d.getUTCDay()]}) ${hm(now.getTime())}`;
+  const head = `\u3010\u2611Hittatsu\u301114\u6642\u306E\u5728\u5EAB\u66F4\u65B0 ${d.getUTCMonth() + 1}/${d.getUTCDate()}(${WEEK2[d.getUTCDay()]}) ${hm(now.getTime())}`;
   const lines = [...last.values()].sort((a, b) => itemLabel(a).localeCompare(itemLabel(b), "ja")).map((o) => {
     const label = itemLabel(o);
     const t = o.sheet?.at ? Date.parse(o.sheet.at) : NaN;
@@ -1424,10 +1587,18 @@ function afternoonStockText(out, now = /* @__PURE__ */ new Date(), appUrl = "") 
   STOCK_HOURS_JST,
   afternoonStockText,
   buildSnapshots,
+  companyHolidays,
   consolidateSalesData,
+  dayLabel,
   dedupeCompany,
+  deliveryOf,
+  dueReminderMessage,
+  dueTargetDates,
+  dueTaskOf,
   isAfternoonStockRun,
+  isBusinessDay,
   isMorningRun,
+  jpHolidayName,
   jstDay,
   lastScheduledJst,
   lastStockScheduledJst,
@@ -1435,6 +1606,8 @@ function afternoonStockText(out, now = /* @__PURE__ */ new Date(), appUrl = "") 
   morningFollowUps,
   morningItems,
   morningText,
+  nextBusinessDay,
+  prevBusinessDay,
   purgeDeleted,
   runMasterSync,
   salesRoots,
