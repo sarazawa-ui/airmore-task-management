@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <!-- ビルド番号(デプロイ時に scripts/stamp-version.mjs が実値へ置換)。
      version.json と照合して新バージョンを自動検知・自動リロードする -->
-<script>window.__HITTATSU_BUILD__ = "1796048950708";</script>
+<script>window.__HITTATSU_BUILD__ = "1796135402732";</script>
 <script>
 // プロジェクト管理を単体で開いたとき(以前の招待メール・タスク通知のリンク、ブックマークなど)は、
 // 現行の Hittatsu の画面(左メニュー付き)のプロジェクト管理へ移す。現行の画面の中(iframe)では何もしない
@@ -44,7 +44,7 @@
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-messaging-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-storage-compat.js"></script>
 <!-- 文字単位の同時編集の共通の仕組み(src/collab → npm run build:collab) -->
-<script src="vendor/hittatsu-collab.js?v=1796048950708"></script>
+<script src="vendor/hittatsu-collab.js?v=1796135402732"></script>
 <style>
 :root{
   --primary:#1c5cab;
@@ -2963,6 +2963,25 @@ function fmtLocalDateTime(iso){
 // ===== 会議メモの印刷（PDF保存） =====
 // 別ウィンドウを開くとポップアップブロックに引っかかるため、同じページの中に
 // 印刷用の内容を組み立て、印刷のときだけそれを見せる方式にしている。
+// PDFのファイル名は「会議名_YYYYMMDD」。ブラウザは印刷時のページタイトルを
+// 保存ファイル名の初期値にするので、印刷の間だけ document.title を差し替える。
+// 日付は会議の日付、無ければ作成日、それも無ければ今日。
+function meetingPdfFileName(m){
+  m = m || {};
+  const safe = String(m.name || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().replace(/^\.+|\.+$/g, '') || '会議メモ';
+  const ymd = v => {
+    if(!v) return '';
+    const s = String(v);
+    const hit = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if(hit) return hit[1] + hit[2] + hit[3];
+    const d = new Date(v);
+    if(isNaN(d)) return '';
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}`;
+  };
+  const day = ymd(m.date) || ymd(m.createdAt) || ymd(new Date());
+  return `${safe.slice(0, 80)}_${day}`;
+}
 function printMeeting(m){
   const rows = _meetingDisplayRows(m);
   const atts = _meetingAttendees(m).filter(a => (a.name||'').trim());
@@ -3007,8 +3026,14 @@ function printMeeting(m){
       </div>
     </div>`;
   document.body.classList.add('printing-meeting');
+  const prevTitle = document.title;
+  document.title = meetingPdfFileName(m);
+  let cleaned = false;
   const cleanup = () => {
+    if(cleaned) return;
+    cleaned = true;
     document.body.classList.remove('printing-meeting');
+    document.title = prevTitle;
     window.removeEventListener('afterprint', cleanup);
   };
   window.addEventListener('afterprint', cleanup);
