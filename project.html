@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <!-- ビルド番号(デプロイ時に scripts/stamp-version.mjs が実値へ置換)。
      version.json と照合して新バージョンを自動検知・自動リロードする -->
-<script>window.__HITTATSU_BUILD__ = "1796259046511";</script>
+<script>window.__HITTATSU_BUILD__ = "1796342920562";</script>
 <script>
 // プロジェクト管理を単体で開いたとき(以前の招待メール・タスク通知のリンク、ブックマークなど)は、
 // 現行の Hittatsu の画面(左メニュー付き)のプロジェクト管理へ移す。現行の画面の中(iframe)では何もしない
@@ -44,7 +44,7 @@
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-messaging-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-storage-compat.js"></script>
 <!-- 文字単位の同時編集の共通の仕組み(src/collab → npm run build:collab) -->
-<script src="vendor/hittatsu-collab.js?v=1796259046511"></script>
+<script src="vendor/hittatsu-collab.js?v=1796342920562"></script>
 <style>
 :root{
   --primary:#1c5cab;
@@ -7141,7 +7141,8 @@ async function reauthGoogleAccessToken(reason){
     const provider = new firebase.auth.GoogleAuthProvider();
     provider.addScope('https://www.googleapis.com/auth/calendar.readonly');
     provider.addScope('https://www.googleapis.com/auth/gmail.send');
-    provider.setCustomParameters({ prompt: 'consent', access_type: 'online', include_granted_scopes: 'true' });
+    // ★ 同意画面は毎回出さない(許可済みなら出ない。未許可の権限があるときだけGoogleが自動で出す)。2026-12-04
+    provider.setCustomParameters({ login_hint: _currentUser?.email || '', access_type: 'online', include_granted_scopes: 'true' });
     const result = await firebase.auth().currentUser.reauthenticateWithPopup(provider);
     // 新しい access token を抽出
     let accessToken = null;
@@ -7708,7 +7709,7 @@ async function googleLogin(){
         googleFetchEvents();
       }
     });
-    _gTokenClient.requestAccessToken({prompt:'consent'});
+    _gTokenClient.requestAccessToken({prompt:''}); // 同意画面は初回だけ
   }catch(err){
     alert('Google認証エラー：'+err.message);
   }
@@ -7738,7 +7739,8 @@ async function refreshGoogleAccessToken(silent){
     const provider = new firebase.auth.GoogleAuthProvider();
     provider.addScope('https://www.googleapis.com/auth/calendar.readonly');
     provider.addScope('https://www.googleapis.com/auth/gmail.send');
-    provider.setCustomParameters({ prompt: 'consent', login_hint: _currentUser?.email||'' });
+    // ★ 同意画面は毎回出さない。取り直しはログイン中のアカウントに固定する(2026-12-04)
+    provider.setCustomParameters({ login_hint: _currentUser?.email||'', include_granted_scopes: 'true' });
     const result = await user.reauthenticateWithPopup(provider);
     let accessToken = null;
     try{
@@ -7839,6 +7841,9 @@ function startTokenAutoRefresh(){
       if(typeof firebase === 'undefined' || !firebase.auth || !firebase.auth().currentUser) return;
       if(!_getGisClientId()) return; // クライアントID未設定なら何もしない（従来動作）
       const exp = _currentUser?.expiry || 0;
+      // ★ ログイン時の通行証が十分(残り15分以上)残っている間は、カレンダーはそれで足りるので取り直さない(2026-12-04)
+      const sh = _sharedLoginToken();
+      if(sh && (sh.at + 60*60*1000 - Date.now() >= 15*60*1000)) return;
       // expiry 不明(0) もしくは 残り15分未満 → 更新
       const needRefresh = !exp || (exp - Date.now() < 15*60*1000);
       if(needRefresh){
@@ -7931,13 +7936,36 @@ function hittShowPopupHelp(opts){
   document.body.appendChild(back);
 }
 
+// ★ 統合アプリ(Hittatsu)へのログイン時にもらったGoogleの通行証を借りる(2026-12-04)
+//   ログイン時にカレンダー読み取りの許可も一緒にもらっているため、有効な間(1時間)は
+//   プロジェクト管理で取り直しのポップアップを出さずに予定を取れる。
+//   置き場所は統合アプリと同じタブの sessionStorage(src/budget/firebase.real.js keepSheetsToken)。
+//   Gmail送信の許可は入っていないので、カレンダーの取得にだけ使う(_currentUser.accessToken には入れない)。
+const LOGIN_GTOKEN_KEY = 'hittatsu_login_gtoken';
+let _sharedTokenBad = '';
+function _sharedLoginToken(){
+  try{
+    const o = JSON.parse(sessionStorage.getItem(LOGIN_GTOKEN_KEY) || 'null');
+    if(!o || !o.token || !o.at) return null;
+    if(Date.now() - o.at > 55*60*1000) return null;          // 切れる5分前からは使わない
+    if(o.token === _sharedTokenBad) return null;              // 使えなかった通行証(権限のチェックを外された等)
+    const u = (typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser) || null;
+    const me = String((u && u.email) || _currentUser?.email || '').toLowerCase();
+    if(!me || String(o.email || '').toLowerCase() !== me) return null; // 別のアカウントの通行証は使わない
+    return o;
+  }catch(e){ return null; }
+}
+
 async function googleFetchEvents(silent){
   let token = _currentUser?.accessToken;
   const status = document.getElementById('syncStatus');
   // トークン期限切れチェック
   const expired = _currentUser?.expiry && Date.now() > _currentUser.expiry;
+  // ★ 自分の通行証が無い・切れているときは、まずログイン時の通行証を借りる(取り直しの画面を出さない)
+  const _shared = (!token || expired) ? _sharedLoginToken() : null;
+  if(_shared) token = _shared.token;
   // トークン不在 or 期限切れ時は再取得を試みる
-  if((!token || expired) && _firebaseReady && firebase.auth().currentUser){
+  if(!_shared && (!token || expired) && _firebaseReady && firebase.auth().currentUser){
     if(!silent){
       if(!confirm("Googleカレンダー連携の権限を取得します。\n権限取得用のポップアップが表示されます。続けますか？")) return;
     }
@@ -7950,7 +7978,7 @@ async function googleFetchEvents(silent){
     if(!silent) alert("Googleログインが必要です。再ログインしてください。");
     return;
   }
-  if(_currentUser.expiry && Date.now() > _currentUser.expiry){
+  if(!_shared && _currentUser.expiry && Date.now() > _currentUser.expiry){
     if(status) status.textContent = "トークン期限切れ";
     if(!silent) alert("トークン期限切れ。再ログインしてください");
     return;
@@ -7965,6 +7993,11 @@ async function googleFetchEvents(silent){
   const url = `https://www.googleapis.com/calendar/v3/calendars/${calId}/events?timeMin=${tMin.toISOString()}&timeMax=${tMax.toISOString()}&singleEvents=true&orderBy=startTime&maxResults=500`;
   try{
     let res = await fetch(url, { headers: { Authorization: 'Bearer '+token } });
+    // 借りた通行証が使えなかった(期限切れ・カレンダーの許可なし) → 以後は使わず、従来の流れでやり直す
+    if(_shared && (res.status === 401 || res.status === 403)){
+      _sharedTokenBad = _shared.token;
+      return googleFetchEvents(silent);
+    }
     // 401 = トークン期限切れ → 自動的に再認証して再試行（silent と同じモードを引き継ぐ）
     if(res.status === 401 && _firebaseReady && firebase.auth().currentUser){
       console.log("Access token expired, attempting refresh (silent="+!!silent+")");
@@ -11734,8 +11767,9 @@ async function appLogin(){
       const provider = new firebase.auth.GoogleAuthProvider();
       provider.addScope('https://www.googleapis.com/auth/calendar.readonly');
       provider.addScope('https://www.googleapis.com/auth/gmail.send');
-      // 必ず同意画面を出してスコープを確実に付与
-      provider.setCustomParameters({ prompt: 'consent', access_type: 'online', include_granted_scopes: 'true' });
+      // ★ 同意画面は毎回出さない(未許可の権限があるときだけGoogleが自動で出す)。
+      //   ログインのときだけはアカウントを選んでもらい、意図しないアカウントで入るのを防ぐ(2026-12-04)
+      provider.setCustomParameters({ prompt: 'select_account', access_type: 'online', include_granted_scopes: 'true' });
       // ★ PWA スタンドアロンモード / モバイル端末では popup が機能しないため redirect に切替
       const isStandalone = window.matchMedia('(display-mode: standalone)').matches
                         || window.navigator.standalone === true;
@@ -11811,7 +11845,7 @@ async function appLogin(){
               const provider = new firebase.auth.GoogleAuthProvider();
               provider.addScope('https://www.googleapis.com/auth/calendar.readonly');
               provider.addScope('https://www.googleapis.com/auth/gmail.send');
-              provider.setCustomParameters({ prompt: 'consent', access_type: 'online', include_granted_scopes: 'true' });
+              provider.setCustomParameters({ prompt: 'select_account', access_type: 'online', include_granted_scopes: 'true' });
               await firebase.auth().signInWithRedirect(provider);
             }catch(e){ alert('リダイレクト方式も失敗しました：'+(e.message||e)); }
           }
@@ -11863,7 +11897,7 @@ async function appLogin(){
         }
       }
     });
-    _authTokenClient.requestAccessToken({prompt:'consent'});
+    _authTokenClient.requestAccessToken({prompt:'select_account'});
   }catch(err){
     alert("Google読み込み失敗："+err.message);
   }
@@ -12197,6 +12231,7 @@ function appLogout(){
   _currentUser = null;
   saveSession();
   try{ localStorage.removeItem(AUTH_KEY); }catch(e){}
+  try{ sessionStorage.removeItem(LOGIN_GTOKEN_KEY); }catch(e){} // ログイン時に借りた通行証も捨てる
   updateSyncStatus('offline');
   hideApp();
   // 念のため WS 切替メニューも閉じる + サブコレ系のローカルキャッシュも破棄
