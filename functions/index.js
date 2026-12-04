@@ -393,6 +393,133 @@ exports.cleanupSentReminders = onSchedule(
   }
 );
 
+
+// ============================================================
+// 期日の前営業日のお知らせ(2026-12-01 追加)
+//   プロジェクト管理のタスクの期日(due)の1営業日前の朝9時(日本時間)に、担当へ知らせる。
+//   営業日 = 土日・祝日・会社の休業日(ポータルのカレンダーの「休業日」)を除く日。
+//   今日が営業日なら「明日〜次の営業日」が期日のタスクを拾う(金曜は土・日・月の分)。
+//   送り方は個人の「通知の受け取り方」(メールだけ/両方/Chatだけ)に従い、アプリのプッシュ通知も送る。
+//   同じ人の分は1通にまとめる。重複防止は sentReminders(due_日付_メール。3日後に cleanupSentReminders が掃除)。
+//   判定と文面は元ソースの server/dueReminder.ts(masterSync.bundle.js に同梱)。
+// ============================================================
+async function postChatTo(url, text) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json; charset=UTF-8" }, body: JSON.stringify({ text }) });
+  if (!r.ok) throw new Error(`Googleチャットへの送信に失敗しました(${r.status})`);
+}
+
+exports.sendDueReminders = onSchedule(
+  { schedule: "0 9 * * 1-5", timeZone: "Asia/Tokyo", secrets: [GMAIL_SA_KEY] },
+  async () => {
+    const db = admin.firestore();
+    const today = masterSync.jstDay(Date.now());
+    let calendar = null;
+    try {
+      const p = await db.doc("sync3/portal").get();
+      calendar = p.exists ? ((p.data() || {}).m || {}).calendar : null;
+    } catch (e) {
+      console.warn("[due] portal calendar unreadable:", e.message);
+    }
+    const extra = masterSync.companyHolidays(calendar);
+    const dates = masterSync.dueTargetDates(today, extra);
+    if (!dates.length) {
+      console.log(`[due] skip ${today} (not a business day)`);
+      return;
+    }
+    console.log(`[due] ${today} → due ${dates.join(",")}`);
+
+    // 担当(メール)ごとにまとめる
+    const byEmail = new Map(); // email -> { name, items: [], wsIds: Set }
+    const wsSnap = await db.collection("workspaces").get();
+    for (const ws of wsSnap.docs) {
+      const wsData = ws.data() || {};
+      const wsName = wsData.wsName || ws.id;
+      const members = Array.isArray(wsData.authMembers) ? wsData.authMembers : [];
+      let tSnap;
+      try {
+        tSnap = await db.collection(`sync3/pm-${ws.id}/tasks`).where("due", "in", dates).get();
+      } catch (e) {
+        console.error(`[due] tasks unreadable ws=${ws.id}:`, e.message);
+        continue;
+      }
+      const goalNames = {};
+      for (const d of tSnap.docs) {
+        const t = masterSync.dueTaskOf(d.id, d.data(), dates);
+        if (!t) continue;
+        const m = members.find((a) => a && a.name === t.owner && a.email);
+        if (!m) {
+          console.warn(`[due] no email for owner=${t.owner} ws=${ws.id} task=${t.id}`);
+          continue;
+        }
+        if (t.goal && !(t.goal in goalNames)) {
+          try {
+            const g = await db.doc(`sync3/pm-${ws.id}/goals/${t.goal}`).get();
+            goalNames[t.goal] = g.exists && !(g.data() || {})._deleted ? (g.data() || {}).name || "" : "";
+          } catch {
+            goalNames[t.goal] = "";
+          }
+        }
+        const email = String(m.email).trim().toLowerCase();
+        if (!byEmail.has(email)) byEmail.set(email, { name: m.name, items: [], wsIds: new Set() });
+        const box = byEmail.get(email);
+        box.items.push({ ...t, wsId: ws.id, wsName, goalName: t.goal ? goalNames[t.goal] : "" });
+        box.wsIds.add(ws.id);
+      }
+    }
+
+    let hooks = {};
+    try {
+      const h = await db.doc("globalBudget/userChatHooks").get();
+      hooks = h.exists ? h.data() || {} : {};
+    } catch {}
+
+    let sent = 0;
+    for (const [email, box] of byEmail) {
+      const ref = db.collection("sentReminders").doc(`due_${today}_${email}`);
+      try {
+        await ref.create({ reservedAt: admin.firestore.FieldValue.serverTimestamp(), kind: "due", email });
+      } catch {
+        continue; // 既に送った(または他の実行が送っている)
+      }
+      const msg = masterSync.dueReminderMessage(box.name, box.items, APP_BASE_URL);
+      const how = masterSync.deliveryOf(email, hooks);
+      let chatOk = false, mailOk = false, pushOk = false;
+      if (how.chat) {
+        try { await postChatTo(how.chat, msg.chat); chatOk = true; } catch (e) { console.error(`[due][chat] ${email}:`, e.message); }
+      }
+      if (how.mail || !chatOk) {
+        try { mailOk = await sendMail(email, email, msg.subject, msg.text); } catch (e) { console.error(`[due][email] ${email}:`, e.message); }
+      }
+      // プッシュ通知(アプリを入れている端末)
+      try {
+        const first = box.items[0];
+        const url = `${APP_BASE_URL}project.html?ws=${encodeURIComponent(first.wsId)}&task=${encodeURIComponent(first.id)}`;
+        for (const wsId of box.wsIds) {
+          const tk = await db.collection(`workspaces/${wsId}/pushTokens`).where("email", "==", email).get();
+          const tokens = tk.docs.map((d) => d.data().token).filter(Boolean);
+          if (!tokens.length) continue;
+          const r = await admin.messaging().sendEachForMulticast({
+            tokens,
+            notification: { title: `📅 期日前日: ${first.name}${box.items.length > 1 ? ` ほか${box.items.length - 1}件` : ""}`, body: `期日 ${masterSync.dayLabel(first.due)}` },
+            data: { taskId: first.id, wsId: first.wsId, url },
+            webpush: { fcmOptions: { link: url } },
+          });
+          if (r.successCount > 0) pushOk = true;
+        }
+      } catch (e) {
+        console.error(`[due][push] ${email}:`, e.message);
+      }
+      if (chatOk || mailOk || pushOk) {
+        sent++;
+        await ref.set({ sentAt: admin.firestore.FieldValue.serverTimestamp(), tasks: box.items.map((i) => `${i.wsId}/${i.id}`), chat: chatOk, mail: mailOk, push: pushOk }, { merge: true });
+      } else {
+        try { await ref.delete(); } catch {}
+      }
+    }
+    console.log(`[due] done. people=${byEmail.size}, sent=${sent}`);
+  }
+);
+
 // 古い変更履歴(workspaces/*/history)を毎日掃除（90日経過分削除）。
 // 画面は最新500件しか表示しない(limit(500))ため、古い履歴はUIから到達できない。
 // 放置するとDB全体の大半を履歴が占め、バックアップやコールドロードの読み取りが
