@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <!-- ビルド番号(デプロイ時に scripts/stamp-version.mjs が実値へ置換)。
      version.json と照合して新バージョンを自動検知・自動リロードする -->
-<script>window.__HITTATSU_BUILD__ = "1798427490723";</script>
+<script>window.__HITTATSU_BUILD__ = "1798511406675";</script>
 <script>
 // プロジェクト管理を単体で開いたとき(以前の招待メール・タスク通知のリンク、ブックマークなど)は、
 // 現行の Hittatsu の画面(左メニュー付き)のプロジェクト管理へ移す。現行の画面の中(iframe)では何もしない
@@ -44,7 +44,7 @@
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-messaging-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.16.0/firebase-storage-compat.js"></script>
 <!-- 文字単位の同時編集の共通の仕組み(src/collab → npm run build:collab) -->
-<script src="vendor/hittatsu-collab.js?v=1798427490723"></script>
+<script src="vendor/hittatsu-collab.js?v=1798511406675"></script>
 <style>
 :root{
   --primary:#1c5cab;
@@ -1954,7 +1954,7 @@ function load(){
   return base();
 }
 function save(){ _psSet(JSON.stringify(S)); }
-function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1400); }
+function toast(msg, ms){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove('show'), ms||1400); }
 
 // ============ NAV ============
 document.querySelectorAll('nav button').forEach(b=>{
@@ -2482,13 +2482,17 @@ function renderBoard(){
     meta.style.display = 'none';
   }
 }
-function openBoardEditor(){
+// 編集を始めたときの掲示板(同時に2人が保存したとき、後の人が先の人の内容を黙って消さないための基準)
+let _boardEditBase = null;   // 編集画面を開いたときの {at, html}
+let _boardPendingBase = null; // 保存してまだ送っていない内容の基準 {at, html}
+function openBoardEditor(prefillHTML){
   const body = document.getElementById('boardBody');
   const editor = document.getElementById('boardEditor');
   const input = document.getElementById('boardInput');
   const editBtn = document.getElementById('boardEditBtn');
   if(!body || !editor || !input) return;
-  input.innerHTML = _boardCurrentHTML();
+  _boardEditBase = { at: Number((S.board||{}).updatedAt||0), html: _boardCurrentHTML() };
+  input.innerHTML = (typeof prefillHTML === 'string') ? prefillHTML : _boardCurrentHTML();
   body.style.display = 'none';
   editor.style.display = '';
   if(editBtn) editBtn.style.display = 'none';
@@ -2513,6 +2517,7 @@ function saveBoard(){
     closeBoardEditor();
     return;
   }
+  if(!_boardPendingBase) _boardPendingBase = _boardEditBase || { at: Number(S.board.updatedAt||0), html: prevHTML };
   S.board.html = newHTML;
   if('text' in S.board) delete S.board.text; // 旧フィールドを残さない
   S.board.updatedAt = Date.now();
@@ -9371,8 +9376,10 @@ function subscribeShared(wsId){
         if(id === 'board'){
           // LWW: updatedAt が新しい方
           const lt = Number((S.board||{}).updatedAt||0), rt = Number(cleaned.updatedAt||0);
-          if(rt >= lt){ S.board = cleaned; mutated = true; }
-          _lastBoardJson = JSON.stringify(S.board); // 不要な書き戻しを防ぐ
+          if(rt >= lt){ S.board = cleaned; mutated = true; _boardPendingBase = null; }
+          // 比較の基準はクラウドの内容。手元の方が新しい(保存してまだ送っていない)ときは、次の送信で送る
+          // (以前は手元の内容を基準にしていたため、保存直後に他の人の更新が届くと、自分の保存が送られないままになった)
+          _lastBoardJson = JSON.stringify(cleaned);
         } else if(id === 'kpt'){
           S.kpt = cleaned; mutated = true;
           _lastKptJson = JSON.stringify(S.kpt); // 不要な書き戻しを防ぐ
@@ -9407,10 +9414,38 @@ async function syncSharedToSubcoll(wsId){
     const cur = JSON.stringify(S.board);
     if(cur !== _lastBoardJson){
       try{
-        await db.doc(`workspaces/${wsId}/shared/board`).set(Object.assign({_modAt: Date.now()}, S.board));
-        _lastBoardJson = cur;
-        count++;
-        logSync('write.board');
+        // クラウドの最新を読み、編集を始めた後に他の人が掲示板を変えていたら上書きしない(トランザクション)
+        const ref = db.doc(`workspaces/${wsId}/shared/board`);
+        const pend = _boardPendingBase;
+        const mine = JSON.parse(cur);
+        const res = await db.runTransaction(async tx => {
+          const snap = await tx.get(ref);
+          const remote = snap.exists ? (snap.data() || {}) : null;
+          if(pend && remote && Number(remote.updatedAt||0) > Number(pend.at||0) && String(remote.html||'') !== String(pend.html||'') && String(remote.html||'') !== String(mine.html||'')){
+            return { conflict: remote };
+          }
+          tx.set(ref, Object.assign({_modAt: Date.now()}, mine));
+          return { ok: true };
+        });
+        if(res.conflict){
+          const cleaned = {};
+          Object.keys(res.conflict).forEach(k => { if(k !== '_modAt') cleaned[k] = res.conflict[k]; });
+          const myHTML = mine.html || '';
+          S.board = cleaned;
+          _lastBoardJson = JSON.stringify(cleaned);
+          _boardPendingBase = null;
+          logSync('write.board.conflict');
+          try{ renderBoard(); }catch(e){}
+          try{ if(typeof renderDashboard === 'function') renderDashboard(); }catch(e){}
+          // 自分の内容は編集画面に残す(相手の内容と見比べて、必要なら保存し直せる)
+          try{ openBoardEditor(myHTML); }catch(e){}
+          setTimeout(() => toast(`📢 ${cleaned.updatedBy || '他の人'}さんが先に掲示板を更新していました。あなたの内容は編集画面に残しています。見比べて保存し直してください`, 8000), 0);
+        } else {
+          if(JSON.stringify(S.board) === cur) _lastBoardJson = cur;
+          _boardPendingBase = null;
+          count++;
+          logSync('write.board');
+        }
       }catch(e){ logSync('write.board.error', {err: String(e && e.message || e)}); }
     }
   }
